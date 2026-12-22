@@ -2,6 +2,7 @@ import os
 import io
 import re
 import time
+import base64
 import sqlite3
 import datetime
 import requests
@@ -33,6 +34,24 @@ def clean_text_output(text: str) -> str:
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
+
+def markdown_to_wp_html(text: str) -> str:
+    lines = (text or "").splitlines()
+    html_parts = []
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("### "):
+            html_parts.append(f"<h3>{re.sub(r'\*\*(.*?)\*\*', r'<strong>\1</strong>', line[4:])}</h3>")
+        elif line.startswith("## "):
+            html_parts.append(f"<h2>{re.sub(r'\*\*(.*?)\*\*', r'<strong>\1</strong>', line[3:])}</h2>")
+        elif line.startswith("# "):
+            html_parts.append(f"<h1>{re.sub(r'\*\*(.*?)\*\*', r'<strong>\1</strong>', line[2:])}</h1>")
+        else:
+            formatted = re.sub(r"\*\*(.*?)\*\*", r"<strong>\1</strong>", line)
+            html_parts.append(f"<p>{formatted}</p>")
+    return "\n".join(html_parts)
 
 @st.cache_resource
 def get_db_connection():
@@ -184,9 +203,18 @@ def run_ai(contents, model_name: str, temperature: float = 0.25, max_output_toke
 # ==========================================
 def get_wp_config():
     base_url = (st.secrets.get("WP_BASE_URL") or DEFAULT_SITE_URL).rstrip("/")
-    username = st.secrets.get("WP_USERNAME") or ""
-    app_password = st.secrets.get("WP_APP_PASSWORD") or ""
+    username = (st.secrets.get("WP_USERNAME") or "").strip()
+    app_password = re.sub(r"\s+", "", (st.secrets.get("WP_APP_PASSWORD") or ""))
     return base_url, username, app_password
+
+def _wp_headers(username: str, app_password: str) -> dict:
+    clean_user = (username or "").strip()
+    clean_pass = re.sub(r"\s+", "", (app_password or ""))
+    token = base64.b64encode(f"{clean_user}:{clean_pass}".encode("utf-8")).decode("ascii")
+    return {
+        "Authorization": f"Basic {token}",
+        "Accept": "application/json",
+    }
 
 def check_site_health(base_url: str) -> dict:
     info = {"reachable": False, "status": None, "wp_api": False, "title": "", "error": ""}
@@ -200,28 +228,28 @@ def check_site_health(base_url: str) -> dict:
     except Exception as e:
         info["error"] = str(e)
     try:
-        r_api = requests.get(f"{base_url}/wp-json", timeout=6)
+        r_api = requests.get(f"{base_url.rstrip('/')}/wp-json", timeout=6)
         info["wp_api"] = r_api.status_code == 200
     except Exception:
         pass
     return info
 
 def wp_create_post(base_url: str, username: str, app_password: str, title: str, html_body: str, status: str = "draft", excerpt: str = ""):
-    url = f"{base_url}/wp-json/wp/v2/posts"
+    url = f"{base_url.rstrip('/')}/wp-json/wp/v2/posts"
     payload = {
         "title": title,
         "content": html_body,
         "status": status,
         "excerpt": excerpt,
     }
-    resp = requests.post(url, auth=(username, app_password), json=payload, timeout=15)
+    resp = requests.post(url, headers=_wp_headers(username, app_password), json=payload, timeout=15)
     resp.raise_for_status()
     return resp.json()
 
 def wp_list_recent_posts(base_url: str, username: str, app_password: str, per_page: int = 5):
-    url = f"{base_url}/wp-json/wp/v2/posts"
+    url = f"{base_url.rstrip('/')}/wp-json/wp/v2/posts"
     params = {"per_page": per_page, "status": "any"}
-    resp = requests.get(url, auth=(username, app_password), params=params, timeout=12)
+    resp = requests.get(url, headers=_wp_headers(username, app_password), params=params, timeout=12)
     resp.raise_for_status()
     return resp.json()
 
@@ -333,7 +361,7 @@ with t_site:
                     parts = build_payload(sys_i, f"العنوان: {site_title}\nالوقائع: {site_notes}", site_file, use_memory)
                     pack = run_ai(parts, model_choice, temperature=0.35)
                     st.session_state["ataa_draft_pack"] = pack
-                    st.session_state["ataa_draft_title"] = site_title or "مادة عطاء المرجعية"
+                    st.session_state["ataa_draft_title"] = (site_title or "مادة عطاء المرجعية").strip()
                     save_record("موقع عطاء المرجعية", st.session_state["ataa_draft_title"], site_notes, pack)
                 except Exception as e:
                     st.error(str(e))
@@ -342,25 +370,26 @@ with t_site:
 
     if "ataa_draft_pack" in st.session_state:
         st.markdown("### 📝 معاينة وقابلية التعديل قبل الإرسال")
+        final_title = st.text_input("عنوان المقال المرسل لـ WordPress:", value=st.session_state.get("ataa_draft_title", "مادة عطاء المرجعية"))
         edited_html = st.text_area("نص المادة (يمكنك تعديله قبل الإرسال):", value=st.session_state["ataa_draft_pack"], height=260)
         c_dl, c_wp = st.columns(2)
         with c_dl:
             st.download_button(
                 "📥 تحميل حزمة النشر (Word)",
-                create_docx_download(edited_html, st.session_state["ataa_draft_title"]),
+                create_docx_download(edited_html, final_title),
                 file_name="ataa_post.docx",
             )
         with c_wp:
             if wp_user and wp_pass:
                 if st.button("🚀 إرسال إلى WordPress"):
                     try:
-                        paragraphs = "".join(f"<p>{p}</p>" for p in edited_html.split("\n") if p.strip())
+                        wp_html = markdown_to_wp_html(edited_html)
                         created = wp_create_post(
                             target_url,
                             wp_user,
                             wp_pass,
-                            st.session_state["ataa_draft_title"],
-                            paragraphs,
+                            final_title,
+                            wp_html,
                             status=wp_status,
                         )
                         st.success(f"تم الإنشاء بنجاح (ID: {created.get('id')}) بحالة: {created.get('status')}")
