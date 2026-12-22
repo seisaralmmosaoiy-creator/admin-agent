@@ -1,8 +1,8 @@
 streamlit
+pandas
+plotly
 google-genai
+pillow
 pypdf
 python-docx
-pillow
-plotly
-pandas
-gTTS
+requests
