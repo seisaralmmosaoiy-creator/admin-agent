@@ -156,21 +156,27 @@ def run_ai(contents, model_name: str, temperature: float = 0.25, max_output_toke
         temperature=temperature,
         max_output_tokens=max_output_tokens,
     )
-    for attempt in range(3):
-        try:
-            res = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=cfg,
-            )
-            return clean_text_output(res.text or "")
-        except Exception as e:
-            last_err = e
-            msg = str(e)
-            if any(k in msg for k in ["429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED"]):
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            break
+    fallback_models = [model_name] + [
+        m for m in ["gemini-3.5-flash-lite", "gemini-3.7-flash", "gemini-3.1-pro-preview"] if m != model_name
+    ]
+    for m_name in fallback_models:
+        for attempt in range(2):
+            try:
+                res = client.models.generate_content(
+                    model=m_name,
+                    contents=contents,
+                    config=cfg,
+                )
+                return clean_text_output(res.text or "")
+            except Exception as e:
+                last_err = e
+                msg = str(e)
+                if "404" in msg or "NOT_FOUND" in msg:
+                    break
+                if any(k in msg for k in ["429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED"]):
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                break
     raise RuntimeError(f"تعذر التنفيذ ({model_name}): {last_err}")
 
 # ==========================================
@@ -226,7 +232,7 @@ with st.sidebar:
     st.header("⚡ إعدادات الأداء والربط")
     model_choice = st.selectbox(
         "النموذج النشط:",
-        ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
+        ["gemini-3.5-flash-lite", "gemini-3.7-flash", "gemini-3.1-pro-preview"],
         index=0,
     )
     use_memory = st.checkbox("🧠 ربط الذاكرة التراكمية", value=True)
@@ -303,7 +309,12 @@ with t_site:
     site_title = st.text_input("عنوان مبدئي للمادة:")
     site_file = st.file_uploader("📎 إرفاق صور أو ملف الفعالية:", type=["pdf", "docx", "txt", "png", "jpg", "jpeg"], key="site_f")
     site_notes = st.text_area("الوقائع، الفروع المشاركة، التواريخ، أو النقاط الأساسية:", height=120)
-    publish_status = st.radio("حالة النشر عند الإرسال لـ WordPress:", ["draft (مسودة للمراجعة)", "publish (نشر مباشر)"], horizontal=True)
+    publish_status = st.radio(
+        "حالة النشر عند الإرسال لـ WordPress:",
+        ["draft (مسودة للمراجعة)", "publish (نشر مباشر)"],
+        index=0,
+        horizontal=True,
+    )
     wp_status = "publish" if publish_status.startswith("publish") else "draft"
 
     if st.button("✍️ توليد حزمة النشر (SEO + نص + وسوم)", type="primary"):
